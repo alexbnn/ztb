@@ -1,6 +1,9 @@
 # 🧠 ZTB Site Automation
 **Automate (Zscaler ZTB) site creation and VLAN provisioning — API-driven, reliable, and HA-aware.**
 
+> 💻 **Web UI available** — see [Web GUI (Docker)](#-web-gui-docker) below.
+
+
 Author: **Mike Dechow (@m1k3d)**  
 Repo: [github.com/m1k3d/ztb-site-automation](https://github.com/m1k3d/ztb-site-automation)  
 License: MIT  
@@ -11,7 +14,7 @@ Version: 1.5.0
 ## 🚀 Overview
 
 This automation suite is designed to **rapidly deploy Zscaler ZTB sites** — including VLANs, HA pairs, and template-based configurations — using a CSV-driven workflow.  
-It mirrors the same behavior and API calls used by the ZTB UI, but at **scale**.
+It mirrors the same behavior and API calls used by the ZTB UI.
 
 ### ✨ Key Capabilities
 
@@ -274,3 +277,80 @@ VLANs not visible	Template missing zone mapping	Check UI template config
 🧭 License
 
 This project is licensed under the MIT License — feel free to modify and extend it for your own organization.
+
+---
+
+## 🖥️ Web GUI (Docker)
+
+A modern React + FastAPI web console. **All site/VLAN config lives in a SQLite database (`./data/ztb.db`)** — CSVs are no longer required.
+
+**Features**
+- Dashboard with site stats and token-status pills (ZTB & ZPA)
+- Sites table editor with auto-saving inline edits (per-row PATCH on blur)
+- VLAN editor per site in a modal, backed by the same database
+- "Pull Site" calls the ZTB API over WebSocket and inserts directly into the database
+- "Deploy" runs `bulk_create.deploy_from_data()` in-process and streams logs over WebSocket — no subprocess
+- Settings page that securely edits `.env` (secrets are write-only, never sent back to the browser)
+- One-time auto-migration: the first boot imports any existing `sites.csv` + `vlans/*.csv` into the database
+
+**Stack**
+- Storage: SQLite (`./data/ztb.db`, single file, mounted as a Docker volume)
+- Backend: FastAPI + Uvicorn (`server/`)
+- Frontend: React 18 + Vite + Tailwind + shadcn/ui (`webapp/`)
+- WebSocket log streaming — pull and deploy run in the FastAPI process via a thread-pool, with progress emitted through a thread-local logger
+- Single Docker image (multi-stage build)
+
+**CLI still works**
+- `python3 pull_site.py --site-name "Foo"` saves directly to the database
+- `python3 bulk_create.py` reads sites with `post=1` from the database (use `--csv old.csv` to fall back to the legacy file format)
+
+### 🚀 Quick start
+
+```bash
+# 1. Make sure host files exist (so docker-compose bind mounts don't create dirs)
+./scripts/prep.sh
+
+# 2. Build and run
+docker compose up -d --build
+
+# 3. Open
+open http://localhost:8000
+```
+
+The container mounts `./.env`, `./sites.csv`, and `./vlans/` so all changes you make in the UI are written to the same files the CLI scripts use — you can mix and match.
+
+### 🛠️ Local development (no Docker)
+
+```bash
+# Backend
+pip install -r requirements.txt -r server-requirements.txt
+uvicorn server.main:app --reload --port 8000
+
+# Frontend (new terminal)
+cd webapp
+npm install
+npm run dev
+# UI on http://localhost:5173, proxying /api to :8000
+```
+
+### 📁 New files added by the GUI
+
+```
+server/
+  main.py                 # FastAPI app + startup migration + SPA fallback
+  db.py                   # SQLite schema, repository helpers
+  config.py
+  routers/                # sites, vlans, deploy (WS), settings, auth
+  services/               # env_io, migrate (csv → sqlite), csv_io, runner
+webapp/
+  src/
+    pages/                # Dashboard, Sites, PullSite, Deploy, Settings, VlanEditor
+    components/ui/        # shadcn primitives
+    components/layout/    # Sidebar, TopBar
+    hooks/useDeployStream.ts
+data/                     # SQLite database (created on first run)
+Dockerfile                # multi-stage: Node build → Python runtime
+docker-compose.yml
+scripts/prep.sh           # creates .env / data dir before first `compose up`
+server-requirements.txt
+```

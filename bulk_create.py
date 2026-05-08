@@ -25,12 +25,37 @@ Environment (.env):
   BEARER=<raw-token>
 """
 
-import os, sys, csv, json, time, ipaddress, argparse, pathlib, subprocess, re
-from typing import Any, Dict, List, Tuple, Optional, Iterable, Set
+import os, sys, csv, json, time, ipaddress, argparse, pathlib, subprocess, re, threading
+from typing import Any, Callable, Dict, List, Tuple, Optional, Iterable, Set
 import requests
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 import zpa_provisioning
 import ztb_login
+
+# ------------------------
+# Pluggable logger (thread-local) so the FastAPI server can capture output
+# without losing CLI behavior.
+# ------------------------
+_emit_local = threading.local()
+
+
+def set_emit(fn: Optional[Callable[[str], None]]) -> None:
+    """Set a per-thread emit function. Pass None to revert to _log()."""
+    _emit_local.fn = fn
+
+
+def _log(*args, **kwargs) -> None:
+    fn = getattr(_emit_local, "fn", None)
+    if fn is None:
+        print(*args, **kwargs)
+        return
+    sep = kwargs.get("sep", " ")
+    line = sep.join(str(a) for a in args)
+    try:
+        fn(line)
+    except Exception:
+        # Last-resort: never let logging break execution
+        print(*args, **kwargs)
 
 # ------------------------
 # tiny .env loader (OVERWRITES existing env vars)
@@ -77,30 +102,30 @@ def _ensure_bearer_present_or_login():
     if bearer:
         return
     if not LOGIN_SCRIPT.exists():
-        print("ERROR: BEARER not set and ztb_login.py not found. Please run login manually.", file=sys.stderr)
+        _log("ERROR: BEARER not set and ztb_login.py not found. Please run login manually.", file=sys.stderr)
         sys.exit(1)
-    print("🔐 BEARER missing — invoking ztb_login.py to obtain a fresh token…")
+    _log("🔐 BEARER missing — invoking ztb_login.py to obtain a fresh token…")
     try:
         subprocess.run([sys.executable, str(LOGIN_SCRIPT)], check=True)
     except subprocess.CalledProcessError as e:
-        print(f"ERROR: ztb_login.py failed with exit code {e.returncode}", file=sys.stderr)
+        _log(f"ERROR: ztb_login.py failed with exit code {e.returncode}", file=sys.stderr)
         sys.exit(1)
     load_env_file(".env")  # overwrite back into process
 
 def _refresh_bearer_and_update_session(session: requests.Session) -> bool:
     if not LOGIN_SCRIPT.exists():
-        print("ERROR: Cannot refresh token automatically (ztb_login.py not found).", file=sys.stderr)
+        _log("ERROR: Cannot refresh token automatically (ztb_login.py not found).", file=sys.stderr)
         return False
-    print("🔄 401 Unauthorized — refreshing token via ztb_login.py and retrying once…")
+    _log("🔄 401 Unauthorized — refreshing token via ztb_login.py and retrying once…")
     try:
         subprocess.run([sys.executable, str(LOGIN_SCRIPT)], check=True)
     except subprocess.CalledProcessError as e:
-        print(f"ERROR: ztb_login.py failed with exit code {e.returncode}", file=sys.stderr)
+        _log(f"ERROR: ztb_login.py failed with exit code {e.returncode}", file=sys.stderr)
         return False
     load_env_file(".env")
     new_bearer = (os.environ.get("BEARER") or "").strip()
     if not new_bearer:
-        print("ERROR: ztb_login.py ran but BEARER is still empty.", file=sys.stderr)
+        _log("ERROR: ztb_login.py ran but BEARER is still empty.", file=sys.stderr)
         return False
     session.headers["Authorization"] = f"Bearer {new_bearer}"
     return True
@@ -110,13 +135,13 @@ def get_sessions_and_bases() -> Tuple[requests.Session, str, str, str, str]:
     base_env = os.environ.get("ZTB_API_BASE") or os.environ.get("ZIA_API_BASE") or ""
     base_root = _normalize_base_root(base_env)
     if not base_root:
-        print("ERROR: Missing ZTB_API_BASE (or ZIA_API_BASE) in .env", file=sys.stderr)
+        _log("ERROR: Missing ZTB_API_BASE (or ZIA_API_BASE) in .env", file=sys.stderr)
         sys.exit(1)
 
     _ensure_bearer_present_or_login()
     bearer = (os.environ.get("BEARER") or "").strip()
     if not bearer:
-        print("ERROR: BEARER still missing after ztb_login.py.", file=sys.stderr)
+        _log("ERROR: BEARER still missing after ztb_login.py.", file=sys.stderr)
         sys.exit(1)
 
     base_v3 = f"{base_root}/api/v3"
@@ -134,7 +159,20 @@ def get_sessions_and_bases() -> Tuple[requests.Session, str, str, str, str]:
     })
     return s, base_v3, base_v2, origin_host, referer
 
-session, API_V3, API_V2, ORIGIN, REFERER = get_sessions_and_bases()
+# Lazily initialized so importing this module doesn't trigger a network login.
+session: Optional[requests.Session] = None
+API_V3: str = ""
+API_V2: str = ""
+ORIGIN: str = ""
+REFERER: str = ""
+
+
+def _ensure_state() -> None:
+    """Initialize the global session and base URLs on first use."""
+    global session, API_V3, API_V2, ORIGIN, REFERER
+    if session is not None:
+        return
+    session, API_V3, API_V2, ORIGIN, REFERER = get_sessions_and_bases()
 
 # -------- utils --------
 def read_csv_rows(p: pathlib.Path) -> List[Dict[str, str]]:
@@ -151,7 +189,7 @@ def render_template(ctx: Dict[str, Any]) -> str:
 
 def _d(method: str, url: str, status: int):
     if DEBUG:
-        print(f"* {method} {url}\n  -> {status}")
+        _log(f"* {method} {url}\n  -> {status}")
 
 # Central request wrapper with 401 refresh
 def _request_with_auto_refresh(method: str, url: str, *, params=None, headers=None, timeout=60, json=None, data=None) -> requests.Response:
@@ -246,7 +284,7 @@ class TemplateResolver:
                 self._by_lower_name.setdefault(nm.lower(), []).append(t)
         self._loaded = True
         if DEBUG:
-            print(f"Loaded {sum(len(v) for v in self._by_lower_name.values())} templates")
+            _log(f"Loaded {sum(len(v) for v in self._by_lower_name.values())} templates")
     def resolve(self, name: str) -> Optional[str]:
         self._load()
         hits = self._by_lower_name.get(name.strip().lower(), [])
@@ -310,7 +348,7 @@ class LocationResolver:
                 self._by_lower_name[nm.lower()] = int(lid)
         self._loaded = True
         if DEBUG:
-            print(f"Loaded {len(self._by_lower_name)} ZIA locations")
+            _log(f"Loaded {len(self._by_lower_name)} ZIA locations")
 
     def resolve(self, name: str) -> Optional[int]:
         if not name: return None
@@ -540,10 +578,10 @@ def discover_iface_inventory(site_id: str, gateways_str: str):
     common_trackables = set.intersection(*per_gw_trackables) if per_gw_trackables else set()
 
     if DEBUG:
-        print("Interfaces discovery:")
-        print("  HA link map:", ha_link_map)
-        print("  mgmt names :", mgmt_names)
-        print("  common trackables:", sorted(common_trackables))
+        _log("Interfaces discovery:")
+        _log("  HA link map:", ha_link_map)
+        _log("  mgmt names :", mgmt_names)
+        _log("  common trackables:", sorted(common_trackables))
 
     return ha_link_map, mgmt_names, common_trackables
 
@@ -696,22 +734,213 @@ def build_vrrp_payload(
     }
 
     if DEBUG:
-        print("VRRP payload (keys redacted):", json.dumps(payload, indent=2))
+        _log("VRRP payload (keys redacted):", json.dumps(payload, indent=2))
 
     return payload, link_iface_used, track_value
 
 # -------- site creation (v3) --------
+_ACTIVATION_KEYWORDS = (
+    "activation", "secret_key", "provisioning", "enrollment", "registration",
+    "join_token", "bootstrap", "auth_token", "auth_key", "secret", "passcode",
+    "invite", "share_url", "deploy_url", "activation_url", "qr",
+)
+
+
+def _scan_for_activation(obj: Any, path: str = "") -> Dict[str, Any]:
+    """Walk a JSON-like object and return any key path whose name hints at activation/secret data."""
+    out: Dict[str, Any] = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            full = f"{path}.{k}" if path else str(k)
+            if isinstance(k, str) and any(kw in k.lower() for kw in _ACTIVATION_KEYWORDS):
+                if isinstance(v, (str, int, float, bool)) and v not in (None, "", 0, False):
+                    out[full] = v
+                elif isinstance(v, (dict, list)) and v:
+                    out[full] = v
+            out.update(_scan_for_activation(v, full))
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            out.update(_scan_for_activation(item, f"{path}[{i}]"))
+    return out
+
+
+def _log_response_body(label: str, body: str) -> None:
+    """Pretty-print a JSON body line-by-line (so each line goes through the per-line emit)."""
+    try:
+        parsed = json.loads(body) if body else None
+    except Exception:
+        parsed = None
+    if parsed is not None:
+        _log(f"  {label} (parsed JSON):")
+        for line in json.dumps(parsed, indent=2, sort_keys=True).splitlines():
+            _log(f"    {line}")
+        findings = _scan_for_activation(parsed)
+        if findings:
+            _log("")
+            _log("  🔑 Activation / secret-like fields:")
+            for k, v in findings.items():
+                if isinstance(v, (dict, list)):
+                    _log(f"     {k}: {json.dumps(v)[:300]}")
+                else:
+                    _log(f"     {k}: {v}")
+    else:
+        _log(f"  {label} (raw, {len(body)} bytes):")
+        for line in (body or "").splitlines() or [body]:
+            _log(f"    {line}")
+
+
 def create_site(template_id: str, payload: Dict[str, Any]) -> Tuple[bool, str, Optional[int]]:
     url = f"{API_V3}/templates/{template_id}/deploy_site?refresh_token=enabled"
     r = post_json(url, payload, headers=_v3_headers())
+    body = r.text or ""
     cid = None
     try:
-        cid = _parse_cluster_id_from_create_resp(r.text or "")
+        cid = _parse_cluster_id_from_create_resp(body)
     except Exception:
         cid = None
     if r.status_code in (200, 201, 202):
-        return True, r.text, cid
-    return False, f"{r.status_code} {r.text[:300]}", cid
+        if DEBUG:
+            _log_response_body(f"deploy_site response (HTTP {r.status_code})", body)
+        return True, body, cid
+    return False, f"{r.status_code} {body[:300]}", cid
+
+
+def fetch_site_detail_v2(site_id: str) -> Dict[str, Any]:
+    """GET /api/v2/Site/{id} — newly-created sites populate richer fields here (sometimes incl. secret_key)."""
+    url = f"{API_V2}/Site/{site_id}"
+    headers = {"Accept": "application/json, text/plain, */*", "Origin": ORIGIN, "Referer": REFERER}
+    try:
+        return get_json(url, params={"refresh_token": "enabled"}, headers=headers) or {}
+    except Exception as e:
+        _log(f"  (couldn't fetch site detail v2: {e})")
+        return {}
+
+
+# ZIA country enum aliases — map shorthand inputs to the canonical ZIA enum value.
+_COUNTRY_ALIASES = {
+    "US": "UNITED_STATES", "USA": "UNITED_STATES", "U.S.": "UNITED_STATES",
+    "UNITED STATES OF AMERICA": "UNITED_STATES", "AMERICA": "UNITED_STATES",
+    "UK": "UNITED_KINGDOM", "GB": "UNITED_KINGDOM", "GREAT BRITAIN": "UNITED_KINGDOM", "BRITAIN": "UNITED_KINGDOM",
+    "DE": "GERMANY", "DEU": "GERMANY",
+    "FR": "FRANCE", "FRA": "FRANCE",
+    "ES": "SPAIN", "ESP": "SPAIN",
+    "IT": "ITALY", "ITA": "ITALY",
+    "NL": "NETHERLANDS", "NLD": "NETHERLANDS", "HOLLAND": "NETHERLANDS",
+    "CA": "CANADA", "CAN": "CANADA",
+    "MX": "MEXICO", "MEX": "MEXICO",
+    "BR": "BRAZIL", "BRA": "BRAZIL",
+    "AU": "AUSTRALIA", "AUS": "AUSTRALIA",
+    "JP": "JAPAN", "JPN": "JAPAN",
+    "CN": "CHINA", "CHN": "CHINA",
+    "IN": "INDIA", "IND": "INDIA",
+    "SG": "SINGAPORE", "SGP": "SINGAPORE",
+    "CH": "SWITZERLAND", "CHE": "SWITZERLAND",
+    "IE": "IRELAND", "IRL": "IRELAND",
+    "SE": "SWEDEN", "SWE": "SWEDEN",
+    "NO": "NORWAY", "NOR": "NORWAY",
+    "FI": "FINLAND", "FIN": "FINLAND",
+    "DK": "DENMARK", "DNK": "DENMARK",
+    "PL": "POLAND", "POL": "POLAND",
+    "AT": "AUSTRIA", "AUT": "AUSTRIA",
+    "BE": "BELGIUM", "BEL": "BELGIUM",
+    "PT": "PORTUGAL", "PRT": "PORTUGAL",
+    "AE": "UNITED_ARAB_EMIRATES", "UAE": "UNITED_ARAB_EMIRATES",
+    "ZA": "SOUTH_AFRICA",
+    "KR": "SOUTH_KOREA", "SOUTH KOREA": "SOUTH_KOREA",
+    "NZ": "NEW_ZEALAND",
+}
+
+
+def _normalize_country(raw: str) -> str:
+    """Normalize a country input ('us', 'United States', 'USA', 'united_states') to ZIA enum format."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    upper = s.upper().replace("-", "_")
+    # Direct alias hit
+    if upper in _COUNTRY_ALIASES:
+        return _COUNTRY_ALIASES[upper]
+    # Try alias after stripping spaces (e.g. "United States" -> "UNITED STATES")
+    spaced = upper
+    if spaced in _COUNTRY_ALIASES:
+        return _COUNTRY_ALIASES[spaced]
+    # Default: convert spaces to underscores (works for already-normalized inputs)
+    return upper.replace(" ", "_")
+
+
+def fetch_gateway_activation(site_id: str) -> List[Dict[str, Any]]:
+    """Fetch /api/v2/Gateway/?siteID=... — each row has activation_link with the bootstrap code."""
+    url = f"{API_V2}/Gateway/"
+    headers = {"Accept": "application/json, text/plain, */*", "Origin": ORIGIN, "Referer": REFERER}
+    try:
+        data = get_json(url, params={"siteID": site_id, "refresh_token": "enabled"}, headers=headers)
+    except Exception as e:
+        _log(f"  (couldn't fetch gateway activation: {e})")
+        return []
+    rows: List[Dict[str, Any]] = []
+    if isinstance(data, dict):
+        rows = data.get("rows") or (data.get("result") or {}).get("rows") or []
+    elif isinstance(data, list):
+        rows = data
+    return rows or []
+
+
+def _extract_activation_code(link: str) -> str:
+    """Pull the ?code=... parameter from an activation URL."""
+    try:
+        from urllib.parse import urlparse, parse_qs
+        q = parse_qs(urlparse(link).query)
+        return (q.get("code") or [""])[0]
+    except Exception:
+        return ""
+
+
+def log_activation_links(site_id: str) -> List[Dict[str, str]]:
+    """Pretty-print gateway activation links (URL + code) and return a structured list."""
+    gws = fetch_gateway_activation(site_id)
+    out: List[Dict[str, str]] = []
+    if not gws:
+        return out
+    _log("")
+    _log("  🔑 Gateway activation:")
+    for g in gws:
+        name = g.get("gateway_name") or g.get("display_name") or "(unknown)"
+        gid = g.get("gateway_id", "")
+        link = g.get("activation_link") or ""
+        code = _extract_activation_code(link) if link else ""
+        gw_ip = g.get("gateway_ip_address") or ""
+        out.append({"gateway_name": name, "gateway_id": gid, "activation_link": link, "activation_code": code, "ip": gw_ip})
+        _log(f"     • {name}  (gateway_id={gid})")
+        if code:
+            _log(f"         code:  {code}")
+        if link:
+            _log(f"         url:   {link}")
+        if gw_ip:
+            _log(f"         ip:    {gw_ip}")
+    return out
+
+
+def fetch_site_list_v2_by_id(site_id: str) -> Dict[str, Any]:
+    """Fallback: scan /api/v2/Site/ for our new site (some tenants don't expose /Site/{id})."""
+    url = f"{API_V2}/Site/"
+    headers = {"Accept": "application/json, text/plain, */*", "Origin": ORIGIN, "Referer": REFERER}
+    try:
+        data = get_json(url, params={"refresh_token": "enabled"}, headers=headers)
+    except Exception:
+        return {}
+    rows = []
+    if isinstance(data, dict):
+        rows = data.get("rows") or (data.get("result") or {}).get("rows") or []
+    elif isinstance(data, list):
+        rows = data
+    target = str(site_id).strip()
+    for r in rows or []:
+        if str(r.get("id", "")).strip() == target:
+            return r
+        clusters = r.get("clusters") or []
+        if any(str(c.get("cluster_id", "")) == target for c in clusters if isinstance(c, dict)):
+            return r
+    return {}
 
 # --- v2 VLAN helpers ---
 def _network_base_from_start(start_ip: str, subnet_bits: str) -> Optional[str]:
@@ -821,7 +1050,7 @@ def configure_private_dns(session: requests.Session, api_v2: str, site_id: str, 
         return True
 
     if dry_run:
-        print(f"   [DRY-RUN] Would configure Private DNS for site {site_id}: {ips}")
+        _log(f"   [DRY-RUN] Would configure Private DNS for site {site_id}: {ips}")
         return True
 
     # Use the exact pattern from the screenshot:
@@ -845,26 +1074,20 @@ def configure_private_dns(session: requests.Session, api_v2: str, site_id: str, 
         # We updated put_json to accept params
         r = put_json(url, payload, headers={"Accept": "application/json", "Content-Type": "application/json"}, params=params)
         if r.status_code in (200, 201, 204):
-            print(f"   ✅ Configured Private DNS: {ips}")
+            _log(f"   ✅ Configured Private DNS: {ips}")
             return True
         else:
-            print(f"   ❌ Failed to configure Private DNS: {r.status_code} {r.text[:200]}")
+            _log(f"   ❌ Failed to configure Private DNS: {r.status_code} {r.text[:200]}")
             return False
     except Exception as e:
-        print(f"   ❌ Error configuring Private DNS: {e}")
+        _log(f"   ❌ Error configuring Private DNS: {e}")
         return False
 
-def process_vlans_for_site(session: requests.Session, api_v2: str, site_id: str, gw_ids: str, cluster_id: int, vlans_file: str, row: Dict[str, str], dry_run: bool = False):
-    if not vlans_file or not os.path.exists(vlans_file):
+def process_vlans_for_site(session: requests.Session, api_v2: str, site_id: str, gw_ids: str, cluster_id: int, vlans: List[Dict[str, Any]], row: Dict[str, str], dry_run: bool = False):
+    if not vlans:
         return
 
-    try:
-        vlans = load_vlans(vlans_file)
-    except Exception as e:
-        print(f"   ⚠️  Failed to load VLANs from {vlans_file}: {e}")
-        return
-
-    print(f"   Processing {len(vlans)} VLANs from {os.path.basename(vlans_file)}...")
+    _log(f"   Processing {len(vlans)} VLANs...")
     
     # Use wan_dns as default for per_network_dns if not specified
     per_net_dns = (row.get("wan_dns") or "").strip()
@@ -874,7 +1097,7 @@ def process_vlans_for_site(session: requests.Session, api_v2: str, site_id: str,
         v2_payload = vlan_to_v2_payload(v, gw_ids, cluster_id, per_network_dns=per_net_dns)
         
         if dry_run:
-             print(f"   [DRY-RUN] Would POST VLAN {v.get('name')} tag={v.get('tag')}")
+             _log(f"   [DRY-RUN] Would POST VLAN {v.get('name')} tag={v.get('tag')}")
              vlan_ok += 1
              continue
 
@@ -883,9 +1106,9 @@ def process_vlans_for_site(session: requests.Session, api_v2: str, site_id: str,
             vlan_ok += 1
         else:
             vlan_fail += 1
-            print(f"    ❌ VLAN ERR: {m}")
+            _log(f"    ❌ VLAN ERR: {m}")
     
-    print(f"   ✅ VLANs processed: OK={vlan_ok} ERR={vlan_fail}")
+    _log(f"   ✅ VLANs processed: OK={vlan_ok} ERR={vlan_fail}")
 
     # Post-processing: Enable and Share Over VPN (Restored from original logic)
     if dry_run:
@@ -920,7 +1143,7 @@ def process_vlans_for_site(session: requests.Session, api_v2: str, site_id: str,
             continue
         vid = find_id_for(v)
         if not vid:
-            print(f"    ⚠️  WARN enable: could not match VLAN id for {v.get('name')}/{v.get('tag')}")
+            _log(f"    ⚠️  WARN enable: could not match VLAN id for {v.get('name')}/{v.get('tag')}")
             continue
         
         # Only update if needed? The original code just did it.
@@ -934,12 +1157,12 @@ def process_vlans_for_site(session: requests.Session, api_v2: str, site_id: str,
         try:
             r_put = put_json(url, payload, headers=v2_hdrs)
             if r_put.status_code not in (200, 204):
-                print(f"    ⚠️  WARN enable PUT {vid}: {r_put.status_code} {r_put.text[:180]}")
+                _log(f"    ⚠️  WARN enable PUT {vid}: {r_put.status_code} {r_put.text[:180]}")
             else:
-                # print(f"    ✅ Enabled VLAN {v.get('name')}") # Optional: reduce noise
+                # _log(f"    ✅ Enabled VLAN {v.get('name')}") # Optional: reduce noise
                 pass
         except Exception as e:
-            print(f"    ⚠️  Error enabling VLAN {vid}: {e}")
+            _log(f"    ⚠️  Error enabling VLAN {vid}: {e}")
 
     # b) share_over_vpn (PATCH)
     for v in vlans:
@@ -947,7 +1170,7 @@ def process_vlans_for_site(session: requests.Session, api_v2: str, site_id: str,
             continue
         vid = find_id_for(v)
         if not vid:
-            print(f"    ⚠️  WARN share_over_vpn: could not match VLAN id for {v.get('name')}/{v.get('tag')}")
+            _log(f"    ⚠️  WARN share_over_vpn: could not match VLAN id for {v.get('name')}/{v.get('tag')}")
             continue
         
         url = f"{api_v2}/Network/share-over-vpn?refresh_token=enabled"
@@ -955,27 +1178,21 @@ def process_vlans_for_site(session: requests.Session, api_v2: str, site_id: str,
         try:
             r_patch = patch_json(url, payload, headers=v2_hdrs)
             if r_patch.status_code not in (200, 204):
-                print(f"    ⚠️  WARN share_over_vpn PATCH {vid}: {r_patch.status_code} {r_patch.text[:180]}")
+                _log(f"    ⚠️  WARN share_over_vpn PATCH {vid}: {r_patch.status_code} {r_patch.text[:180]}")
             else:
-                # print(f"    ✅ Shared VLAN {v.get('name')} over VPN")
+                # _log(f"    ✅ Shared VLAN {v.get('name')} over VPN")
                 pass
         except Exception as e:
-            print(f"    ⚠️  Error sharing VLAN {vid}: {e}")
+            _log(f"    ⚠️  Error sharing VLAN {vid}: {e}")
 
-def configure_vrrp(session: requests.Session, api_v2: str, gw_ids: str, cluster_id: int, vlans_file: str, row: Dict[str, str], site_id: str, dry_run: bool = False):
-    # 1. Load VLANs (needed for track interface discovery)
-    try:
-        vlans = load_vlans(vlans_file) if vlans_file else []
-    except:
-        vlans = []
-    
-    # 2. Build payload
+def configure_vrrp(session: requests.Session, api_v2: str, gw_ids: str, cluster_id: int, vlans: List[Dict[str, Any]], row: Dict[str, str], site_id: str, dry_run: bool = False):
+    # Build payload
     try:
         payload, link_used, track_val = build_vrrp_payload(
             cluster_id, gw_ids, row, vlans, site_id=site_id, vrid=row.get("vrrp_vrid", "16")
         )
     except SystemExit as e:
-        print(f"   ❌ VRRP Config Failed: {e}")
+        _log(f"   ❌ VRRP Config Failed: {e}")
         return
 
     if not payload:
@@ -983,8 +1200,8 @@ def configure_vrrp(session: requests.Session, api_v2: str, gw_ids: str, cluster_
         return
 
     if dry_run:
-        print(f"   [DRY-RUN] Would POST VRRP config for cluster {cluster_id}")
-        print(f"             Link: {link_used}, Track: {track_val}")
+        _log(f"   [DRY-RUN] Would POST VRRP config for cluster {cluster_id}")
+        _log(f"             Link: {link_used}, Track: {track_val}")
         return
 
     url = _vrrp_url(cluster_id)
@@ -992,210 +1209,314 @@ def configure_vrrp(session: requests.Session, api_v2: str, gw_ids: str, cluster_
     
     ok, msg, code = post_vrrp(url, headers, payload)
     if ok:
-         print(f"   ✅ VRRP Configured (Link={link_used}, Track={track_val})")
+         _log(f"   ✅ VRRP Configured (Link={link_used}, Track={track_val})")
     else:
-         print(f"   ❌ VRRP Failed: {code} {msg}")
+         _log(f"   ❌ VRRP Failed: {code} {msg}")
 
-# -------- main --------
+# -------- per-site deploy --------
+def _deploy_one(r: Dict[str, str], vlans: List[Dict[str, Any]], *, dry_run: bool) -> bool:
+    """Deploy a single site. Returns True on success. Uses module-level state."""
+    site_name = (r.get("site_name") or "").strip()
+    if not site_name:
+        _log("SKIP: row missing site_name")
+        return False
+
+    try:
+        validate_row_is_ha_consistent(r)
+    except SystemExit as e:
+        _log(str(e))
+        return False
+
+    template_id = (r.get("template_id") or "").strip()
+    if not template_id:
+        ok_tid, resolved_tid, err = ensure_template_id_for_row(r)
+        if not ok_tid or not resolved_tid:
+            _log(f"SKIP: {site_name}: {err}")
+            return False
+        template_id = resolved_tid
+        if DEBUG:
+            _log(f"Resolved template_name='{r.get('template_name')}' -> template_id={template_id}")
+
+    dhcp_ip = (r.get("dhcp_server_ip") or "").strip()
+    svc = (r.get("dhcp_service_mode") or "").strip().lower()
+    if svc not in ("", "relay", "server", "inherit"):
+        svc = ""
+    if not svc and dhcp_ip:
+        svc = "relay"
+    if svc == "relay" and not dhcp_ip:
+        _log(f"ERR : {site_name}: dhcp_service=relay requires dhcp_server_ip")
+        return False
+
+    ctx = dict(r)
+    zname = (r.get("zia_location_name") or "").strip()
+    country = (r.get("country") or "").strip()
+    city = (r.get("city") or "").strip()
+    tz = (r.get("tz") or "").strip()
+    existing_loc_id = None
+    if zname:
+        existing_loc_id = ZIA_LOCATIONS.resolve(zname)
+        if existing_loc_id and DEBUG:
+            _log(f"  Mapping zia_location_name='{zname}' -> existing_location_id={existing_loc_id}")
+            _log(f"  INFO: Will use existing ZIA Location ID {existing_loc_id} ({zname})")
+        elif existing_loc_id:
+            _log(f"  INFO: Using existing ZIA Location ID {existing_loc_id} for '{zname}'")
+        elif zname and not existing_loc_id:
+            missing = []
+            if not country:
+                missing.append("Country")
+            if not tz:
+                missing.append("Timezone")
+            if missing:
+                _log(
+                    f"ERR : {site_name}: ZIA Location '{zname}' does not exist in your tenant "
+                    f"and required field(s) missing: {', '.join(missing)}.\n"
+                    "       → Open Sites and either:\n"
+                    "         • change ZIA Location to an existing location name, OR\n"
+                    "         • fill in Country and Timezone (City is optional)."
+                )
+                return False
+            _log(f"  WARN: zia_location_name='{zname}' not found in ZIA, will create NEW location ({country}, tz={tz}).")
+
+    ctx["template_id"] = template_id
+    ctx["dhcp_service_mode"] = svc
+    if existing_loc_id:
+        ctx["existing_location_id"] = existing_loc_id
+
+    try:
+        rendered = render_template(ctx)
+        payload = json.loads(rendered)
+    except Exception as e:
+        _log(f"ERR : {site_name}: template render failed: {e}")
+        return False
+
+    if svc == "relay":
+        payload["dhcp_service"] = "relay"
+        payload["dhcp_server_ip"] = dhcp_ip
+    elif svc == "server":
+        payload["dhcp_service"] = "server"
+        payload.pop("dhcp_server_ip", None)
+
+    # When creating a NEW ZIA location, override the location block with the full
+    # field set ZIA requires (the Jinja template only renders name + country).
+    if not existing_loc_id and zname and country and tz:
+        country_norm = _normalize_country(country)
+        details: Dict[str, Any] = {
+            "name": zname,
+            "country": country_norm,
+            "tz": tz,
+            "profile": "CORPORATE",
+        }
+        if city:
+            details["city"] = city
+        payload["location"] = {
+            "is_existing_location": False,
+            "details": details,
+        }
+
+    if dry_run:
+        wan_preview = _collect_wan_ifaces_from_row(r)
+        lan_preview = _collect_lan_ifaces_from_vlans(vlans, exclude=wan_preview + ["mgmt"])
+        link_preview = (r.get("vrrp_link_interface") or "").strip().lower() if (r.get("gateway_name_b") or "").strip() else ""
+        track_preview = ",".join(_unique_preserve([*wan_preview, *lan_preview]))
+        _log(f"DRY: {site_name}: site-payload bytes={len(rendered)} (after inject: {len(json.dumps(payload))})")
+        _log(f"     VLANs: total={len(vlans)}; WAN-ifaces={wan_preview}; LAN-ifaces={lan_preview}")
+        if link_preview:
+            _log(f"     VRRP preview: VRID={str(r.get('vrrp_vrid','16'))}, link='{link_preview}', track='{track_preview}'")
+        if str(r.get("appc_provision", "")).lower() in ("1", "true", "yes"):
+            base_root = API_V3.split("/api/v3")[0]
+            zpa_provisioning.provision_zpa_for_site(r, session, base_root, cluster_id=99999, dry_run=True)
+        return True
+
+    ok_site, msg, cluster_hint = create_site(template_id, payload)
+    if not ok_site:
+        _log(f"ERR : {site_name}: site create failed: {msg}")
+        return False
+    if cluster_hint:
+        _log(f"OK  : {site_name}: site create accepted (cluster_id={cluster_hint})")
+    else:
+        _log(f"OK  : {site_name}: site create accepted")
+
+    gateways_str, cluster_id = resolve_gateway_ids_and_cluster(
+        site_name,
+        prefer_cluster_id=cluster_hint,
+        retries=POLL_RETRIES,
+        delay=POLL_DELAY_S,
+    )
+    if not gateways_str or not cluster_id:
+        _log(f"ERR : {site_name}: gateway/cluster not ready (gateways='{gateways_str}', cluster={cluster_id})")
+        return False
+    if DEBUG:
+        _log(f"Gateways: {gateways_str}  Cluster: {cluster_id}")
+
+    site_id: Optional[str] = None
+    # Try to resolve site_id once, regardless of private_dns, so we can dump
+    # the post-create site detail (often where activation/secret fields appear).
+    for i in range(10):
+        existing = find_site_row_by_name(site_name)
+        if existing:
+            ci = existing.get("cluster_info") or {}
+            site_id = ci.get("site_id") or existing.get("site_id") or existing.get("id")
+            if site_id:
+                break
+        if i < 9:
+            time.sleep(2)
+
+    if site_id:
+        log_activation_links(str(site_id))
+        if DEBUG:
+            _log("")
+            detail = fetch_site_detail_v2(str(site_id)) or fetch_site_list_v2_by_id(str(site_id))
+            if detail:
+                _log_response_body(f"Site detail after create (site_id={site_id})", json.dumps(detail))
+
+    private_dns = r.get("private_dns", "")
+    if private_dns:
+        if site_id:
+            configure_private_dns(session, API_V2, site_id, private_dns, dry_run=False)
+        else:
+            _log("   ⚠️  Could not find site ID for Private DNS config (checked 10x)")
+
+    if vlans:
+        if not site_id:
+            existing = find_site_row_by_name(site_name)
+            site_id = existing.get("id") if existing else None
+        if site_id:
+            process_vlans_for_site(session, API_V2, site_id, gateways_str, cluster_id, vlans, r, dry_run=False)
+        else:
+            _log("   ⚠️  Skipping VLANs: site_id not found")
+
+    if len(gateways_str.split(",")) > 1:
+        if not site_id:
+            existing = find_site_row_by_name(site_name)
+            site_id = existing.get("id") if existing else None
+        configure_vrrp(session, API_V2, gateways_str, cluster_id, vlans, r, site_id, dry_run=False)
+
+    if str(r.get("appc_provision", "")).lower() in ("1", "true", "yes"):
+        base_root = API_V3.split("/api/v3")[0]
+        zpa_provisioning.provision_zpa_for_site(r, session, base_root, cluster_id=cluster_id, dry_run=False)
+
+    return True
+
+
+# -------- single-site entry point --------
+def deploy_one_from_data(
+    row: Dict[str, Any],
+    vlans: List[Dict[str, Any]],
+    *,
+    dry_run: bool = False,
+    debug: bool = False,
+    emit: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Deploy a single site (used by the Sites-page Deploy button)."""
+    global DEBUG
+    if emit is not None:
+        set_emit(emit)
+    try:
+        DEBUG = bool(debug)
+        _ensure_state()
+        if not session:
+            _log("Failed to login to ZTB", file=sys.stderr)
+            return {"ok": False, "error": "auth_failed"}
+        ok = _deploy_one(row, vlans or [], dry_run=dry_run)
+        return {"ok": bool(ok), "dry_run": bool(dry_run)}
+    finally:
+        if emit is not None:
+            set_emit(None)
+
+
+# -------- public entry point (for FastAPI and CLI) --------
+def deploy_from_data(
+    rows: List[Dict[str, Any]],
+    vlans_for: Callable[[str], List[Dict[str, Any]]],
+    *,
+    dry_run: bool = False,
+    debug: bool = False,
+    emit: Optional[Callable[[str], None]] = None,
+) -> Dict[str, int]:
+    """
+    Deploy each row that has post=1 (string '1', int 1, bool True).
+    `vlans_for(site_name)` returns the list of VLAN dicts for a site.
+    """
+    global DEBUG
+    if emit is not None:
+        set_emit(emit)
+    try:
+        DEBUG = bool(debug)
+        _ensure_state()
+        if not session:
+            _log("Failed to login to ZTB", file=sys.stderr)
+            return {"ok": 0, "fail": 0}
+
+        def _truthy(v: Any) -> bool:
+            return str(v).strip().lower() in ("1", "true", "yes", "y")
+
+        todo = [r for r in rows if _truthy(r.get("post", ""))]
+        if not todo:
+            _log("Nothing to do. Mark rows with post=1.")
+            return {"ok": 0, "fail": 0}
+
+        _log(f"Posting {len(todo)} site(s)…\n")
+        ok = 0
+        fail = 0
+        for r in todo:
+            site_name = (r.get("site_name") or "").strip()
+            try:
+                vlans = vlans_for(site_name) if site_name else []
+            except Exception as e:
+                _log(f"WARN: vlans_for({site_name}) failed: {e}")
+                vlans = []
+            if _deploy_one(r, vlans or [], dry_run=dry_run):
+                ok += 1
+            else:
+                fail += 1
+        _log("\nDone.")
+        return {"ok": ok, "fail": fail}
+    finally:
+        if emit is not None:
+            set_emit(None)
+
+
+# -------- CLI --------
 def main():
     global DEBUG
-    ap = argparse.ArgumentParser(description="Bulk create sites then add VLANs from vlans_file (via gateway_id + cluster_id)")
-    ap.add_argument("--csv", default="sites.csv", help="Path to sites.csv")
-    ap.add_argument("--dry-run", action="store_true", help="Render site payloads only; do not POST")
+    ap = argparse.ArgumentParser(description="Deploy sites/VLANs from the database (or a sites.csv).")
+    ap.add_argument("--csv", default="", help="Optional: read from a sites.csv instead of the database")
+    ap.add_argument("--dry-run", action="store_true", help="Render payloads only; do not POST")
     ap.add_argument("--debug", action="store_true", help="Print each HTTP call and status code")
     args = ap.parse_args()
     DEBUG = bool(args.debug)
 
-    sites_path = pathlib.Path(args.csv)
-    if not sites_path.exists():
-        print(f"ERROR: {sites_path} not found", file=sys.stderr); sys.exit(1)
+    if args.csv:
+        sites_path = pathlib.Path(args.csv)
+        if not sites_path.exists():
+            _log(f"ERROR: {sites_path} not found", file=sys.stderr)
+            sys.exit(1)
+        rows = read_csv_rows(sites_path)
 
-    rows = read_csv_rows(sites_path)
-    todo = [r for r in rows if (r.get("post") or "").strip() == "1"]
-    if not todo:
-        print("Nothing to do. Mark rows with post=1 in sites.csv."); return
+        def vlans_for_csv(site_name: str) -> List[Dict[str, Any]]:
+            for r in rows:
+                if (r.get("site_name") or "").strip() == site_name:
+                    vf = (r.get("vlans_file") or "").strip()
+                    if vf and os.path.exists(vf):
+                        try:
+                            return load_vlans(vf)
+                        except Exception as e:
+                            _log(f"   ⚠️  Failed to load {vf}: {e}")
+                            return []
+            return []
 
-    print(f"Posting {len(todo)} site(s)…\n")
-    ok = 0; fail = 0
+        deploy_from_data(rows, vlans_for_csv, dry_run=args.dry_run, debug=args.debug)
+    else:
+        # DB-backed mode
+        sys.path.insert(0, str(ROOT))
+        from server import db  # local import to avoid circulars at module load
+        rows = db.list_sites()
 
-    # Initialize session
-    # session is already global and initialized at top level
-    if not session:
-        print("Failed to login to ZTB", file=sys.stderr); sys.exit(1)
+        def vlans_for_db(site_name: str) -> List[Dict[str, Any]]:
+            return db.vlans_for_site_name(site_name)
 
-    for r in todo:
-        site_name   = (r.get("site_name") or "").strip()
-        template_id = (r.get("template_id") or "").strip()
-        vlans_file  = (r.get("vlans_file") or "").strip()
+        deploy_from_data(rows, vlans_for_db, dry_run=args.dry_run, debug=args.debug)
 
-        if not site_name:
-            print("SKIP: row missing site_name"); fail += 1; continue
-
-        # Validate HA row consistency early
-        try:
-            validate_row_is_ha_consistent(r)
-        except SystemExit as e:
-            print(str(e)); fail += 1; continue
-
-        # Resolve template_id if missing (from template_name)
-        if not template_id:
-            ok_tid, resolved_tid, err = ensure_template_id_for_row(r)
-            if not ok_tid or not resolved_tid:
-                print(f"SKIP: {site_name}: {err}")
-                fail += 1; continue
-            template_id = resolved_tid
-            if DEBUG:
-                print(f"Resolved template_name='{r.get('template_name')}' -> template_id={template_id}")
-
-        # --- DHCP relay inference & validation (per-site) ---
-        dhcp_ip = (r.get("dhcp_server_ip") or "").strip()
-        svc = (r.get("dhcp_service_mode") or "").strip().lower()
-        if svc not in ("", "relay", "server", "inherit"):
-            svc = ""
-        if not svc and dhcp_ip:
-            svc = "relay"
-        if svc == "relay" and not dhcp_ip:
-            print(f"ERR : {site_name}: dhcp_service=relay requires dhcp_server_ip in sites.csv")
-            fail += 1; continue
-
-        # Jinja context
-        ctx = dict(r)
-        
-        # Resolve ZIA Location (if zia_location_name exists, try to find its ID)
-        zname = (r.get("zia_location_name") or "").strip()
-        existing_loc_id = None
-        if zname:
-            # We have a name, check if it exists in ZIA
-            existing_loc_id = ZIA_LOCATIONS.resolve(zname)
-            if existing_loc_id and DEBUG:
-                print(f"  Mapping zia_location_name='{zname}' -> existing_location_id={existing_loc_id}")
-                print(f"  INFO: Will use existing ZIA Location ID {existing_loc_id} ({zname})")
-            elif existing_loc_id:
-                # Always show this info even if not debug, since it changes behavior significantly
-                print(f"  INFO: Using existing ZIA Location ID {existing_loc_id} for '{zname}'")
-            elif zname and not existing_loc_id:
-                print(f"  WARN: zia_location_name='{zname}' not found in ZIA, will create NEW location.")
-
-        ctx["template_id"] = template_id
-        ctx["dhcp_service_mode"] = svc
-        if existing_loc_id:
-            ctx["existing_location_id"] = existing_loc_id
-
-        # Render site payload
-        try:
-            rendered = render_template(ctx)
-            payload  = json.loads(rendered)
-        except Exception as e:
-            print(f"ERR : {site_name}: template render failed: {e}")
-            fail += 1; continue
-
-        # Ensure DHCP keys as needed
-        if svc == "relay":
-            payload["dhcp_service"] = "relay"
-            payload["dhcp_server_ip"] = dhcp_ip
-        elif svc == "server":
-            payload["dhcp_service"] = "server"
-            payload.pop("dhcp_server_ip", None)
-
-        # If dry-run, preview and continue
-        if args.dry_run:
-            try:
-                vlans = load_vlans(vlans_file) if vlans_file else []
-            except Exception as e:
-                vlans = []
-                print(f"    VLAN load warn: {e}")
-            wan_preview = _collect_wan_ifaces_from_row(r)
-            lan_preview = _collect_lan_ifaces_from_vlans(vlans, exclude=wan_preview+["mgmt"])
-            link_preview = (r.get("vrrp_link_interface") or "").strip().lower() if (r.get("gateway_name_b") or "").strip() else ""
-            track_preview = ",".join(_unique_preserve([*wan_preview, *lan_preview]))
-            print(f"DRY: {site_name}: site-payload bytes={len(rendered)} (after inject: {len(json.dumps(payload))})")
-            print(f"     VLANs: total={len(vlans)}; WAN-ifaces={wan_preview}; LAN-ifaces={lan_preview}")
-            if link_preview:
-                print(f"     VRRP preview (keys redacted): VRID={str(r.get('vrrp_vrid','16'))}, link='{link_preview}', track='{track_preview}'")
-            
-            # 7) ZPA Provisioning (Dry Run)
-            if str(r.get("appc_provision", "")).lower() in ("1", "true", "yes"):
-                 base_root = API_V3.split("/api/v3")[0]
-                 zpa_provisioning.provision_zpa_for_site(r, session, base_root, cluster_id=99999, dry_run=True)
-
-            ok += 1; continue
-
-        # 1) Create site (v3)
-        # FIX: Use 'payload' (rendered JSON) instead of 'r' (raw CSV row) to avoid 400 "Gateway details required"
-        ok_site, msg, cluster_hint = create_site(template_id, payload)
-        if not ok_site:
-            print(f"ERR : {site_name}: site create failed: {msg}")
-            fail += 1; continue
-        print(f"OK  : {site_name}: site create → {msg[:160]}")
-
-        # 2) Resolve gateway ids + cluster (short poll)
-        gateways_str, cluster_id = resolve_gateway_ids_and_cluster(
-            site_name,
-            prefer_cluster_id=cluster_hint,
-            retries=POLL_RETRIES,
-            delay=POLL_DELAY_S
-        )
-        if not gateways_str or not cluster_id:
-            print(f"ERR : {site_name}: gateway/cluster not ready (gateways='{gateways_str}', cluster={cluster_id})")
-            fail += 1; continue
-        if DEBUG:
-            print(f"Gateways: {gateways_str}  Cluster: {cluster_id}")
-
-        # 3) Load VLANs
-        # We just check existence here, actual loading is in process_vlans_for_site
-        if vlans_file and not os.path.exists(vlans_file):
-             print(f"   ⚠️  VLANs file not found: {vlans_file}")
-
-        # 4) Configure Private DNS (New Step)
-        private_dns = r.get("private_dns", "")
-        if private_dns:
-            # Retry lookup for site_id if not already found
-            site_id = None
-            # Increase retries to match polling duration
-            for i in range(10):
-                existing = find_site_row_by_name(site_name)
-                if existing:
-                    # Try multiple fields for site_id, similar to pull_site.py
-                    ci = existing.get("cluster_info") or {}
-                    site_id = ci.get("site_id") or existing.get("site_id") or existing.get("id")
-                    if site_id:
-                        break
-                if i < 9: time.sleep(2)
-
-            if site_id:
-                configure_private_dns(session, API_V2, site_id, private_dns, dry_run=args.dry_run)
-            else:
-                print(f"   ⚠️  Could not find site ID for Private DNS config (checked 10x)")
-                if existing:
-                    print(f"       DEBUG: Found row keys: {list(existing.keys())}")
-
-        # 5) VLANs
-        if vlans_file and os.path.exists(vlans_file):
-            # We need site_id for process_vlans_for_site?
-            # process_vlans_for_site signature: (session, api_v2, site_id, gw_ids, cluster_id, vlans_file, row, dry_run)
-            # We need site_id.
-            if not locals().get("site_id"):
-                 existing = find_site_row_by_name(site_name)
-                 site_id = existing.get("id") if existing else None
-            
-            if site_id:
-                process_vlans_for_site(session, API_V2, site_id, gateways_str, cluster_id, vlans_file, r, dry_run=args.dry_run)
-            else:
-                print(f"   ⚠️  Skipping VLANs: site_id not found")
-
-        # 6) VRRP
-        if len(gateways_str.split(",")) > 1:
-            if not locals().get("site_id"):
-                 existing = find_site_row_by_name(site_name)
-                 site_id = existing.get("id") if existing else None
-            configure_vrrp(session, API_V2, gateways_str, cluster_id, vlans_file, r, site_id, dry_run=args.dry_run)
-
-        # 7) ZPA Provisioning
-        if str(r.get("appc_provision", "")).lower() in ("1", "true", "yes"):
-             base_root = API_V3.split("/api/v3")[0]
-             zpa_provisioning.provision_zpa_for_site(r, session, base_root, cluster_id=cluster_id, dry_run=args.dry_run)
-
-    print("\nDone.")
 
 if __name__ == "__main__":
     main()

@@ -30,9 +30,31 @@
 #       · If any request returns 401 once, we call `ztb_login.py`, update the session header, and retry ONCE.
 #       · Messages are visible (no hidden background behavior).
 
-import os, sys, json, csv, argparse, pathlib, subprocess
-from typing import Any, Dict, List, Optional, Tuple
+import os, sys, json, csv, argparse, pathlib, subprocess, threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import requests
+
+# ------------------------
+# Pluggable logger (thread-local) so the FastAPI server can capture output.
+# ------------------------
+_emit_local = threading.local()
+
+
+def set_emit(fn: Optional[Callable[[str], None]]) -> None:
+    _emit_local.fn = fn
+
+
+def _log(*args, **kwargs) -> None:
+    fn = getattr(_emit_local, "fn", None)
+    if fn is None:
+        print(*args, **kwargs)
+        return
+    sep = kwargs.get("sep", " ")
+    line = sep.join(str(a) for a in args)
+    try:
+        fn(line)
+    except Exception:
+        print(*args, **kwargs)
 
 # ------------------------
 # Paths
@@ -75,14 +97,14 @@ def _normalize_base_root(raw: str) -> str:
 def _invoke_login() -> bool:
     """Run ztb_login.py and reload .env. Return True if BEARER is now set."""
     if not LOGIN_SCRIPT.exists():
-        print("ERROR: ztb_login.py not found; cannot auto-fetch token.", file=sys.stderr)
+        _log("ERROR: ztb_login.py not found; cannot auto-fetch token.", file=sys.stderr)
         return False
-    print("🔐 BEARER missing — invoking ztb_login.py to obtain a fresh token…")
+    _log("🔐 BEARER missing — invoking ztb_login.py to obtain a fresh token…")
     try:
         # visible to user
         subprocess.run([sys.executable, str(LOGIN_SCRIPT)], check=True)
     except subprocess.CalledProcessError as e:
-        print(f"ERROR: ztb_login.py failed with exit code {e.returncode}", file=sys.stderr)
+        _log(f"ERROR: ztb_login.py failed with exit code {e.returncode}", file=sys.stderr)
         return False
     # reload env so we get the new token immediately
     load_env_file(".env")
@@ -90,13 +112,13 @@ def _invoke_login() -> bool:
 
 def _refresh_bearer_and_update_session(session: requests.Session) -> bool:
     """On 401: run login, reload env, update session header."""
-    print("🔄 401 Unauthorized — refreshing token via ztb_login.py and retrying once…")
+    _log("🔄 401 Unauthorized — refreshing token via ztb_login.py and retrying once…")
     if not _invoke_login():
-        print("ERROR: token refresh failed.", file=sys.stderr)
+        _log("ERROR: token refresh failed.", file=sys.stderr)
         return False
     new_bearer = (os.environ.get("BEARER") or "").strip()
     if not new_bearer:
-        print("ERROR: ztb_login.py ran but BEARER is still empty.", file=sys.stderr)
+        _log("ERROR: ztb_login.py ran but BEARER is still empty.", file=sys.stderr)
         return False
     session.headers["Authorization"] = f"Bearer {new_bearer}"
     return True
@@ -106,13 +128,13 @@ def get_session_and_bases():
     base_env = os.environ.get("ZTB_API_BASE") or os.environ.get("ZIA_API_BASE") or ""
     base_root = _normalize_base_root(base_env)
     if not base_root:
-        print("ERROR: Missing ZTB_API_BASE (or legacy ZIA_API_BASE) in environment (.env).", file=sys.stderr)
+        _log("ERROR: Missing ZTB_API_BASE (or legacy ZIA_API_BASE) in environment (.env).", file=sys.stderr)
         sys.exit(1)
 
     # Ensure a bearer exists BEFORE creating the session header
     if not (os.environ.get("BEARER") or "").strip():
         if not _invoke_login():
-            print("ERROR: BEARER still missing after ztb_login.py.", file=sys.stderr)
+            _log("ERROR: BEARER still missing after ztb_login.py.", file=sys.stderr)
             sys.exit(1)
 
     bearer = (os.environ.get("BEARER") or "").strip()
@@ -134,7 +156,19 @@ def get_session_and_bases():
 
     return s, base_v3, base_v2, origin_host, referer
 
-session, BASE_V3, BASE_V2, ORIGIN, REFERER = get_session_and_bases()
+# Lazily initialized so importing this module doesn't trigger network login.
+session: Optional[requests.Session] = None
+BASE_V3: str = ""
+BASE_V2: str = ""
+ORIGIN: str = ""
+REFERER: str = ""
+
+
+def _ensure_state() -> None:
+    global session, BASE_V3, BASE_V2, ORIGIN, REFERER
+    if session is not None:
+        return
+    session, BASE_V3, BASE_V2, ORIGIN, REFERER = get_session_and_bases()
 
 # ------------------------
 # HTTP helpers (with single-run 401 refresh)
@@ -241,17 +275,17 @@ def fetch_templates(search: str = "") -> List[Dict[str, Any]]:
 
 def print_templates(templates: List[Dict[str, Any]]):
     if not templates:
-        print("No templates found.")
+        _log("No templates found.")
         return
     hdr = f"{'name':40}  {'deployment_type':18}  {'platform_type':10}  {'id'}"
-    print(hdr)
-    print("-" * len(hdr))
+    _log(hdr)
+    _log("-" * len(hdr))
     for t in templates:
         name = (t.get("name") or "")[:40]
         dep  = (t.get("deployment_type") or "")[:18]
         plat = (t.get("platform_type") or "")[:10]
         tid  = t.get("id") or ""
-        print(f"{name:40}  {dep:18}  {plat:10}  {tid}")
+        _log(f"{name:40}  {dep:18}  {plat:10}  {tid}")
 
 # ---- Locations API (settings/locations) ----
 def fetch_locations() -> List[Dict[str, Any]]:
@@ -267,26 +301,26 @@ def fetch_locations() -> List[Dict[str, Any]]:
 
 def print_locations(locations: List[Dict[str, Any]]):
     if not locations:
-        print("No locations found.")
+        _log("No locations found.")
         return
     hdr = f"{'name':40}  {'id'}"
-    print(hdr)
-    print("-" * len(hdr))
+    _log(hdr)
+    _log("-" * len(hdr))
     # Sort by name for nicer output
     for loc in sorted(locations, key=lambda x: (x.get("name") or "").lower()):
         name = (loc.get("name") or "")[:40]
         lid  = loc.get("id") or ""
-        print(f"{name:40}  {lid}")
+        _log(f"{name:40}  {lid}")
 
 def print_site_list(rows: List[Dict[str, Any]]):
-    print("Available sites:")
-    print("-" * 60)
+    _log("Available sites:")
+    _log("-" * 60)
     for r in rows:
         name = r.get("location_display_name") or r.get("site_name") or r.get("location") or "-"
         site_id = (r.get("cluster_info") or {}).get("site_id") or r.get("site_id") or r.get("id") or "-"
-        print(f"{name:30}  site_id={site_id}")
-    print("-" * 60)
-    print('Run: python3 pull_site.py --site-name "Utrecht-Branch"')
+        _log(f"{name:30}  site_id={site_id}")
+    _log("-" * 60)
+    _log('Run: python3 pull_site.py --site-name "Utrecht-Branch"')
 
 def match_row_by_name(rows: List[Dict[str, Any]], site_name: str) -> Optional[Dict[str, Any]]:
     wanted = site_name.strip().lower()
@@ -462,137 +496,192 @@ def get_private_dns_members(site_id: str) -> str:
                 ips = [p.split("/")[0] for p in prefixes if isinstance(p, str)]
                 return ",".join(ips)
     except Exception as e:
-        print(f"WARN: Failed to fetch Private DNS members: {e}", file=sys.stderr)
+        _log(f"WARN: Failed to fetch Private DNS members: {e}", file=sys.stderr)
     
     return ""
 
 # ------------------------
-# Main
+# Library entry points (used by FastAPI and CLI)
+# ------------------------
+def list_remote_sites() -> List[Dict[str, Any]]:
+    """Legacy: list sites via /api/v3/Gateway (one row per gateway)."""
+    _ensure_state()
+    return list_gateways_rows()
+
+
+def delete_site_by_name(site_name: str) -> Dict[str, Any]:
+    """DELETE /api/v2/Site/{uuid} where uuid is resolved by display name.
+
+    Returns: {found: bool, uuid: str, status_code: int, body: str}.
+    {found: False} means there's nothing in the tenant to delete (already gone).
+    """
+    _ensure_state()
+    sites = list_all_sites_v2() or []
+    wanted = (site_name or "").strip().lower()
+    target = None
+    for s in sites:
+        nm = (s.get("display_name") or s.get("name") or "").strip().lower()
+        if nm == wanted:
+            target = s
+            break
+    if not target:
+        return {"found": False}
+    uuid = target.get("id")
+    if not uuid:
+        return {"found": False}
+    url = f"{BASE_V2}/Site/{uuid}"
+    headers = {"Accept": "application/json", "Origin": ORIGIN, "Referer": REFERER}
+    r = session.delete(url, params={"refresh_token": "enabled"}, headers=headers, timeout=30)
+    return {"found": True, "uuid": str(uuid), "status_code": r.status_code, "body": (r.text or "")[:300]}
+
+
+def list_all_sites_v2() -> List[Dict[str, Any]]:
+    """List sites via /api/v2/Site/ (one row per site, richer fields)."""
+    _ensure_state()
+    url = f"{BASE_V2}/Site/"
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Origin": ORIGIN,
+        "Referer": REFERER,
+    }
+    data = get_json(url, params={"refresh_token": "enabled"}, headers=headers)
+    if isinstance(data, dict):
+        if isinstance(data.get("rows"), list):
+            return data["rows"]
+        if isinstance(data.get("result"), dict) and isinstance(data["result"].get("rows"), list):
+            return data["result"]["rows"]
+        if isinstance(data.get("result"), list):
+            return data["result"]
+    if isinstance(data, list):
+        return data
+    return []
+
+
+def list_remote_templates(search: str = "") -> List[Dict[str, Any]]:
+    _ensure_state()
+    return fetch_templates(search)
+
+
+def list_remote_locations() -> List[Dict[str, Any]]:
+    _ensure_state()
+    return fetch_locations()
+
+
+def pull_site_data(
+    site_name: str,
+    *,
+    include_wan: bool = False,
+    include_ha: bool = False,
+    emit: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict[str, str], List[Dict[str, str]]]:
+    """
+    Pull a site's config + VLANs from the API and return (site_dict, vlan_dicts).
+    Does NOT write any files.
+    """
+    if emit is not None:
+        set_emit(emit)
+    try:
+        _ensure_state()
+        rows = list_gateways_rows()
+        row = match_row_by_name(rows, site_name)
+        if not row:
+            raise ValueError(f"site not found: {site_name}")
+
+        ci = row.get("cluster_info") or {}
+        site_id = ci.get("site_id") or row.get("site_id") or row.get("id")
+        if not site_id:
+            raise ValueError("could not resolve site_id")
+
+        vlans_all = get_vlans_v2_network(str(site_id))
+        _log(f"Fetched {len(vlans_all)} VLAN(s) from site {site_name}")
+
+        vlans = list(vlans_all)
+        if not include_wan:
+            vlans = [v for v in vlans if not is_wan_vlan(v)]
+        if not include_ha:
+            vlans = [v for v in vlans if not is_ha_internal_vlan(v)]
+        vlan_rows = vlans_to_csv_rows(vlans)
+
+        gws = row.get("gateways") or ci.get("gateways") or []
+        gw_a = gws[0] if isinstance(gws, list) and len(gws) >= 1 else {}
+        gw_b = gws[1] if isinstance(gws, list) and len(gws) >= 2 else {}
+
+        gateway_name_a = row.get("gateway_name") or gw_a.get("gateway_name") or row.get("name") or ""
+        gateway_name_b = gw_b.get("gateway_name", "")
+
+        loc = row.get("location") if isinstance(row.get("location"), dict) else {}
+        private_dns_ips = get_private_dns_members(str(site_id))
+
+        site_row = {
+            "site_name": site_name,
+            "gateway_name": gateway_name_a,
+            "gateway_name_b": gateway_name_b,
+            "city": (loc or {}).get("city", "") or row.get("city", ""),
+            "country": (loc or {}).get("country", "") or row.get("country", ""),
+            "wan0_ip": gw_a.get("wan_ip_address", ""),
+            "wan0_mask": gw_a.get("wan_subnet_mask", ""),
+            "wan0_gw": gw_a.get("default_gw_ip", ""),
+            "wan1_ip": gw_b.get("wan_ip_address", ""),
+            "wan1_mask": gw_b.get("wan_subnet_mask", ""),
+            "wan1_gw": gw_b.get("default_gw_ip", ""),
+            "template_name": row.get("template_name", "") or ci.get("template_name", ""),
+            "template_id": "",
+            "wan_dns": ci.get("per_site_dns", "") or row.get("per_site_dns", ""),
+            "private_dns": private_dns_ips,
+            "dhcp_server_ip": ci.get("dhcp_server_ip", "") or row.get("dhcp_server_ip", ""),
+            "zia_location_name": row.get("zia_location_name", "") or row.get("location_display_name", "") or site_name,
+            "wan_interface_name": gw_a.get("wan_interface", "") or row.get("wan_interface_name", "ge5"),
+            "wan1_interface_name": gw_b.get("wan_interface", ""),
+            "post": "0",
+            "appc_provision": "0",
+        }
+        return site_row, vlan_rows
+    finally:
+        if emit is not None:
+            set_emit(None)
+
+
+# ------------------------
+# CLI
 # ------------------------
 def main():
-    ap = argparse.ArgumentParser(
-        description="List sites OR pull one by name; saves VLANs (JSON+CSV) and updates sites.csv"
-    )
+    ap = argparse.ArgumentParser(description="Pull a site from ZTB into the database (or list templates/locations).")
     ap.add_argument("--site-name", help="Human site name from the UI (e.g. 'Utrecht-Branch')")
-    ap.add_argument("--json-only", action="store_true", help="Skip writing VLAN CSV")
-    ap.add_argument("--include-wan", action="store_true", help="Include WAN VLANs in the CSV (default: excluded)")
-    ap.add_argument("--include-ha", action="store_true", help="Include HA internal VLAN(s) in the CSV (default: excluded)")
-    ap.add_argument("--list-templates", action="store_true", help="List templates (name, deployment_type, platform_type, id)")
-    ap.add_argument("--template-search", default="", help="Optional name filter for --list-templates (uses API 'search' param)")
-    ap.add_argument("--list-locations", action="store_true", help="List ZIA locations (name, id)")
+    ap.add_argument("--include-wan", action="store_true", help="Include WAN VLANs (default: excluded)")
+    ap.add_argument("--include-ha", action="store_true", help="Include HA internal VLAN(s) (default: excluded)")
+    ap.add_argument("--list-templates", action="store_true", help="List templates")
+    ap.add_argument("--template-search", default="", help="Optional name filter for --list-templates")
+    ap.add_argument("--list-locations", action="store_true", help="List ZIA locations")
     args = ap.parse_args()
 
-    # Handle location listing early-out
     if args.list_locations:
-        locs = fetch_locations()
-        print_locations(locs)
+        print_locations(list_remote_locations())
         return
-
-    # Handle template listing early-out
     if args.list_templates:
-        tpls = fetch_templates(args.template_search)
-        print_templates(tpls)
+        print_templates(list_remote_templates(args.template_search))
         return
 
-    rows = list_gateways_rows()
-
-    # If no site name, list sites and exit
     if not args.site_name:
-        print_site_list(rows)
+        print_site_list(list_remote_sites())
         return
 
-    row = match_row_by_name(rows, args.site_name)
-    if not row:
-        print(f"ERROR: site not found: {args.site_name}", file=sys.stderr)
+    try:
+        site_row, vlan_rows = pull_site_data(
+            args.site_name,
+            include_wan=args.include_wan,
+            include_ha=args.include_ha,
+        )
+    except ValueError as e:
+        _log(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
-    # Resolve site_id for v2/Network
-    ci = row.get("cluster_info") or {}
-    site_id = ci.get("site_id") or row.get("site_id") or row.get("id")
-    if not site_id:
-        print("ERROR: Unable to resolve site_id for v2/Network.", file=sys.stderr)
-        sys.exit(1)
+    # Persist to the database (preferred) and print a summary
+    sys.path.insert(0, str(ROOT))
+    from server import db
+    site_id = db.upsert_site(site_row)
+    db.replace_vlans(site_id, vlan_rows)
+    _log(f"Saved site '{site_row['site_name']}' (id={site_id}) with {len(vlan_rows)} VLAN(s) to database.")
 
-    # VLANs
-    vlans_all = get_vlans_v2_network(str(site_id))
-    vlan_json_path = OUT_VLANS_DIR / f"{args.site_name}.json"
-    vlan_json_path.write_text(json.dumps(vlans_all, indent=2) + "\n", encoding="utf-8")
-    print(f"Saved VLANs JSON: {vlan_json_path} (count={len(vlans_all)})")
-
-    # CSV is filtered view:
-    vlans = vlans_all
-    filtered = False
-    if not args.include_wan:
-        vlans = [v for v in vlans if not is_wan_vlan(v)]
-        filtered = True
-    if not args.include_ha:
-        before = len(vlans)
-        vlans = [v for v in vlans if not is_ha_internal_vlan(v)]
-        if len(vlans) != before:
-            filtered = True
-
-    if filtered:
-        print(f"Filtered CSV view. WAN included={args.include_wan}, HA included={args.include_ha}. CSV count={len(vlans)}")
-
-    if not args.json_only:
-        vlan_csv_path = OUT_VLANS_DIR / f"{args.site_name}.csv"
-        write_vlans_csv(vlans, vlan_csv_path)
-        print(f"Saved VLANs CSV : {vlan_csv_path}")
-
-    # --- Extract per-node WAN fields (supports standalone or HA) ---
-    gws = row.get("gateways") or ci.get("gateways") or []
-    gw_a = gws[0] if isinstance(gws, list) and len(gws) >= 1 else {}
-    gw_b = gws[1] if isinstance(gws, list) and len(gws) >= 2 else {}
-
-    gateway_name_a = row.get("gateway_name") or gw_a.get("gateway_name") or row.get("name") or ""
-    gateway_name_b = gw_b.get("gateway_name", "")
-
-    wan0_ip   = gw_a.get("wan_ip_address", "")
-    wan0_mask = gw_a.get("wan_subnet_mask", "")
-    wan0_gw   = gw_a.get("default_gw_ip", "")
-    wan0_if   = gw_a.get("wan_interface", "") or row.get("wan_interface_name","ge5")
-
-    wan1_ip   = gw_b.get("wan_ip_address", "")
-    wan1_mask = gw_b.get("wan_subnet_mask", "")
-    wan1_gw   = gw_b.get("default_gw_ip", "")
-    wan1_if   = gw_b.get("wan_interface", "")
-
-    # Fetch Private DNS
-    private_dns_ips = get_private_dns_members(str(site_id))
-
-    # sites.csv row (defaults you can edit before bulk_create) — leave template_id BLANK on purpose
-    csv_row = {
-        "site_name":           args.site_name,
-        "gateway_name":        gateway_name_a,
-        "gateway_name_b":      gateway_name_b,
-
-        "city":                (row.get("location") or {}).get("city","") if isinstance(row.get("location"), dict) else row.get("city",""),
-        "country":             (row.get("location") or {}).get("country","") if isinstance(row.get("location"), dict) else row.get("country",""),
-
-        "wan0_ip":             wan0_ip,
-        "wan0_mask":           wan0_mask,
-        "wan0_gw":             wan0_gw,
-        "wan1_ip":             wan1_ip,
-        "wan1_mask":           wan1_mask,
-        "wan1_gw":             wan1_gw,
-
-        "template_name":       row.get("template_name","") or ci.get("template_name",""),
-        "template_id":         "",  # intentionally blank; resolve by name at runtime in bulk_create.py
-        "wan_dns":             ci.get("per_site_dns","") or row.get("per_site_dns",""),
-        "private_dns":         private_dns_ips,
-        "dhcp_server_ip":      ci.get("dhcp_server_ip","") or row.get("dhcp_server_ip",""),
-        "zia_location_name":   row.get("zia_location_name","") or row.get("location_display_name","") or args.site_name,
-
-        "wan_interface_name":  wan0_if,
-        "wan1_interface_name": wan1_if,
-
-        "vlans_file":          (OUT_VLANS_DIR / f"{args.site_name}.csv").as_posix(),
-        "post":                "0",
-        "appc_provision":      "0",
-    }
-
-    upsert_sites_csv_row(csv_row)
-    print(f"Upserted row in {CSV_PATH}: {csv_row}")
 
 if __name__ == "__main__":
     main()

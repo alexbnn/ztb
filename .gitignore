@@ -21,3 +21,18 @@ venv/
 vlan/*.json
 out/
 archive/
+
+# Frontend
+webapp/node_modules/
+webapp/dist/
+webapp/.vite/
+
+# Local SQLite database
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Tenant-specific data (kept local; the GUI uses the SQLite DB)
+sites.csv
+vlans/

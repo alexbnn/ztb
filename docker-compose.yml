@@ -1,0 +1,16 @@
+services:
+  ztb:
+    build: .
+    image: ztb-site-automation:latest
+    container_name: ztb-site-automation
+    ports:
+      - "8000:8000"
+    volumes:
+      # Credentials & token cache
+      - ./.env:/app/.env
+      # SQLite database lives here (created on first run)
+      - ./data:/app/data
+      # Optional: keep legacy CSVs around for one-time migration on first boot
+      - ./sites.csv:/app/sites.csv
+      - ./vlans:/app/vlans
+    restart: unless-stopped

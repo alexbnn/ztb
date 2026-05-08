@@ -1,0 +1,16 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+.env
+.venv
+venv
+node_modules
+webapp/node_modules
+webapp/dist
+logs
+archive
+*.log
+.DS_Store
+.idea
+.vscode
